@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthorizationParams } from "@modelcontextprotocol/sdk/server/auth/provider.js";
 import type { OAuthClientInformationFull } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
@@ -31,7 +31,7 @@ describe("resolveJwtSecret", () => {
   const originalVercel = process.env.VERCEL;
   const originalVercelEnv = process.env.VERCEL_ENV;
 
-  beforeEach(() => {
+  afterEach(() => {
     if (originalSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = originalSecret;
     if (originalVercel === undefined) delete process.env.VERCEL;
@@ -49,6 +49,26 @@ describe("resolveJwtSecret", () => {
     delete process.env.JWT_SECRET;
     process.env.VERCEL = "1";
     expect(() => resolveJwtSecret()).toThrow(/JWT_SECRET environment variable is required on Vercel/);
+  });
+});
+
+describe("stateless OAuth client registration", () => {
+  it("recovers the exact registered callback on a fresh instance", async () => {
+    const store = createFreeAgentJWTOAuthProvider().clientsStore;
+    const configured = {
+      ...mockClient(),
+      redirect_uris: ["https://chatgpt.com/connector/oauth/test-callback"],
+    };
+    const registered = await store.registerClient!(configured);
+
+    vi.resetModules();
+    const { createFreeAgentJWTOAuthProvider: createFreshProvider } = await import("./oauth-jwt.js");
+    const freshStore = createFreshProvider().clientsStore;
+    expect(await freshStore.getClient(registered.client_id)).toEqual(registered);
+
+    const lastCharacter = registered.client_id.endsWith("A") ? "B" : "A";
+    const alteredId = registered.client_id.slice(0, -1) + lastCharacter;
+    expect(await freshStore.getClient(alteredId)).toBeUndefined();
   });
 });
 
