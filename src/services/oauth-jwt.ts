@@ -16,7 +16,7 @@
 import jwt from "jsonwebtoken";
 import { AuthorizationParams, OAuthServerProvider } from "@modelcontextprotocol/sdk/server/auth/provider.js";
 import { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
-import { OAuthClientInformationFull, OAuthTokens, OAuthTokenRevocationRequest } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { OAuthClientInformationFull, OAuthClientInformationFullSchema, OAuthTokens, OAuthTokenRevocationRequest } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import crypto from "crypto";
@@ -60,6 +60,10 @@ export function resolveJwtSecret(): string {
 }
 
 const JWT_SECRET = resolveJwtSecret();
+const CLIENT_ID_PREFIX = "dcr1.";
+const CLIENT_ID_KEY = crypto.createHmac("sha256", JWT_SECRET)
+  .update("freeagent-mcp/oauth-client-registration/v1")
+  .digest();
 
 // Testing: Override token expiry for testing OAuth refresh
 // Set MCP_TOKEN_EXPIRY_SECONDS=60 to test 1-minute expiry
@@ -136,11 +140,26 @@ function verifyAuthCode(token: string): AuthCodePayload {
 }
 
 /**
- * Client store for dynamic registration
- * Handles serverless cold starts by allowing "lost" clients to be reconstructed
+ * New registrations carry encrypted metadata in the client ID so an instance
+ * can recover the exact registered redirects without relying on shared memory.
  */
 class JWTClientsStore implements OAuthRegisteredClientsStore {
   async getClient(clientId: string): Promise<OAuthClientInformationFull | undefined> {
+    if (clientId.startsWith(CLIENT_ID_PREFIX)) {
+      try {
+        const payload = Buffer.from(clientId.slice(CLIENT_ID_PREFIX.length), "base64url");
+        if (payload.length <= 28 || CLIENT_ID_PREFIX + payload.toString("base64url") !== clientId) {
+          return undefined;
+        }
+        const decipher = crypto.createDecipheriv("aes-256-gcm", CLIENT_ID_KEY, payload.subarray(0, 12));
+        decipher.setAuthTag(payload.subarray(12, 28));
+        const metadata = Buffer.concat([decipher.update(payload.subarray(28)), decipher.final()]);
+        return OAuthClientInformationFullSchema.parse({ ...JSON.parse(metadata.toString("utf8")), client_id: clientId });
+      } catch {
+        return undefined;
+      }
+    }
+
     const existingClient = clients.get(clientId);
     if (existingClient) {
       return existingClient;
@@ -173,8 +192,11 @@ class JWTClientsStore implements OAuthRegisteredClientsStore {
   }
 
   async registerClient(clientMetadata: OAuthClientInformationFull): Promise<OAuthClientInformationFull> {
-    clients.set(clientMetadata.client_id, clientMetadata);
-    return clientMetadata;
+    const nonce = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", CLIENT_ID_KEY, nonce);
+    const encrypted = Buffer.concat([cipher.update(JSON.stringify(clientMetadata), "utf8"), cipher.final()]);
+    const clientId = CLIENT_ID_PREFIX + Buffer.concat([nonce, cipher.getAuthTag(), encrypted]).toString("base64url");
+    return { ...clientMetadata, client_id: clientId };
   }
 }
 
